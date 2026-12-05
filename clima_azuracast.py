@@ -5,7 +5,7 @@ VERSION V14.1 PROFESSIONAL RADIO IMAGING + EDITOR DE VOZ POR PALABRAS.
 
 Mejoras de V14 sobre V13:
   1) EDITOR DE VOZ PROFESIONAL (edicion_voz_v14.py):
-     - Corte por palabras con timepoints de Google Cloud TTS v1beta1 (SSML_MARK),
+     - Corte por palabras con WordBoundary de Microsoft Edge TTS,
        con fallback por frases y fallback transparente a V13.
      - Detección de palabras clave (MARCA, PROMO, ENERGIA, DATO_CRITICO) con regla
        estricta de inteligibilidad en clima y noticias.
@@ -23,6 +23,9 @@ Mejoras de V14 sobre V13:
      - Permite probar sin subir por SFTP pasando `--local` o `DRY_RUN_LOCAL=1`.
 """
 
+import asyncio
+import edge_tts
+from functools import lru_cache
 import glob
 import io
 import json
@@ -39,7 +42,6 @@ import feedparser
 import numpy as np
 import paramiko
 import requests
-from google.cloud import texttospeech
 from pydub import AudioSegment
 
 try:
@@ -2287,20 +2289,53 @@ def procesar_voz_broadcast_v13(x: np.ndarray, perfil: str = "neutro") -> np.ndar
     return _pico(final_voz, 0.94)
 
 
+# Perfiles argentinos: mismas voces base que Redimidos, con personalidad FM.
+PERFILES_EDGE = {
+    "hombre_grave": ("es-AR-TomasNeural", "-1%", "-12Hz"),
+    "mujer_juvenil": ("es-AR-ElenaNeural", "+5%", "+12Hz"),
+    "hombre_locutor": ("es-AR-TomasNeural", "+3%", "-3Hz"),
+    "mujer_locutora": ("es-AR-ElenaNeural", "+4%", "+5Hz"),
+}
+
+async def _edge_stream(texto, voz, rate, pitch):
+    audio = bytearray()
+    marcas = []
+    comunicador = edge_tts.Communicate(texto, voz, rate=rate, pitch=pitch,
+                                      boundary="WordBoundary")
+    async for chunk in comunicador.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+        elif chunk["type"] == "WordBoundary":
+            marcas.append((chunk["text"], chunk["offset"] / 10000.0,
+                           chunk["duration"] / 10000.0))
+    if not audio:
+        raise RuntimeError("Edge TTS no devolvió audio")
+    return bytes(audio), tuple(marcas)
+
+@lru_cache(maxsize=128)
+def _edge_cached(texto, voz, rate, pitch):
+    for intento in range(3):
+        try:
+            return asyncio.run(_edge_stream(texto, voz, rate, pitch))
+        except Exception:
+            if intento == 2:
+                raise
+            time.sleep(2 ** intento)
+
+
+def sintetizar_edge_con_tiempos(texto, perfil):
+    voz, rate, pitch = PERFILES_EDGE.get(perfil, PERFILES_EDGE["mujer_locutora"])
+    audio, marcas = _edge_cached(texto, voz, rate, pitch)
+    raw = seg_a_array(AudioSegment.from_file(io.BytesIO(audio), format="mp3"))
+    activos = np.where(np.abs(raw).max(axis=1) > 0.015)[0]
+    offset = max(0, int(activos[0]) - int(SR * 0.025)) * 1000.0 / SR if len(activos) else 0.0
+    procesado = procesar_voz_broadcast_v13(_recortar_silencio(raw), perfil=perfil)
+    return procesado, marcas, offset
+
+
 def sintetizar_voz_perfil(client, texto: str, perfil: str, audio_config) -> np.ndarray:
-    mapa = {
-        "hombre_grave": ("es-US-Neural2-B", "0.99", "-2.2st"),
-        "mujer_juvenil": ("es-US-Neural2-A", "1.05", "+1.8st"),
-        "hombre_locutor": ("es-US-Neural2-B", "1.03", "-0.6st"),
-        "mujer_locutora": ("es-US-Neural2-A", "1.04", "+0.8st"),
-    }
-    nombre_voz, rate, pitch = mapa.get(perfil, ("es-US-Neural2-A", "1.03", "+0.0st"))
-    ssml = preparar_ssml_con_pausa_cola(texto, rate=rate, pitch=pitch)
-    entrada = texttospeech.SynthesisInput(ssml=ssml)
-    voz = texttospeech.VoiceSelectionParams(language_code="es-US", name=nombre_voz)
-    resp = client.synthesize_speech(input=entrada, voice=voz, audio_config=audio_config)
-    seg = AudioSegment.from_file(io.BytesIO(resp.audio_content), format="mp3")
-    return procesar_voz_broadcast_v13(_recortar_silencio(seg_a_array(seg)), perfil=perfil)
+    audio, _, _ = sintetizar_edge_con_tiempos(texto, perfil)
+    return audio
 
 
 # ---------------------------------------------------------------------------
@@ -2551,8 +2586,8 @@ def generar_spot_v13(
     if editor_v14 is not None:
         editor_v14.reiniciar_estado_editor_v14()
 
-    client = texttospeech.TextToSpeechClient()
-    audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3)
+    client = None  # Compatibilidad con las firmas V13/V14
+    audio_config = None
     ahora = ahora_argentina()
     abre_mujer = (ahora.hour % 2 == 0)
 
