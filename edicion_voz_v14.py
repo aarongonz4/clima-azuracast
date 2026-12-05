@@ -5,7 +5,7 @@ Ajustes de V14.1:
   - Mayor presencia real de efectos del Editor V14 (sin doble atenuación).
   - Ducking de colas suavizado a -5.5 dB para que los ecos y reverbs respiren
     detrás de la voz sin quedar tapados.
-  - Mantiene corte por palabras con timepoints (v1beta1 SSML_MARK), fallbacks
+  - Mantiene corte por palabras con WordBoundary de Edge TTS, fallbacks
     seguros, regla de inteligibilidad en clima/noticias y cuantización al BPM.
 """
 
@@ -18,13 +18,6 @@ from typing import Any
 
 import numpy as np
 from pydub import AudioSegment
-
-try:
-    from google.cloud import texttospeech_v1beta1 as tts_beta
-except Exception:
-    tts_beta = None
-
-from google.cloud import texttospeech
 
 # ---------------------------------------------------------------------------
 # 1) DICCIONARIO EDITABLE DE PALABRAS CLAVE Y REGLAS DE INTELIGIBILIDAD
@@ -244,33 +237,8 @@ def clasificar_palabras_clave(palabras: list[dict[str, Any]], es_noticia: bool =
 
 
 # ---------------------------------------------------------------------------
-# 4) SÍNTESIS CON TIMEPOINTS (v1beta1 SSML_MARK) + FALLBACKS + CACHÉ
+# 4) SÍNTESIS CON WORDBOUNDARY (EDGE TTS) + FALLBACKS + CACHÉ
 # ---------------------------------------------------------------------------
-
-def _mapa_perfil_voz(perfil: str) -> tuple[str, str, str]:
-    mapa = {
-        "hombre_grave": ("es-US-Neural2-B", "0.99", "-2.2st"),
-        "mujer_juvenil": ("es-US-Neural2-A", "1.05", "+1.8st"),
-        "hombre_locutor": ("es-US-Neural2-B", "1.03", "-0.6st"),
-        "mujer_locutora": ("es-US-Neural2-A", "1.04", "+0.8st"),
-    }
-    return mapa.get(perfil, ("es-US-Neural2-A", "1.03", "+0.0st"))
-
-
-def _construir_ssml_con_marcas(texto: str, rate: str, pitch: str) -> tuple[str, list[str]]:
-    seguro = texto.replace("&", " y ").replace("<", "").replace(">", "").strip()
-    tokens = [tok for tok in seguro.split() if tok]
-    partes_ssml = []
-    for idx, tok in enumerate(tokens):
-        partes_ssml.append(f'<mark name="w{idx}"/>{tok}')
-        if tok.endswith((".", "!", "?")):
-            partes_ssml.append('<break time="190ms"/>')
-        elif tok.endswith(":"):
-            partes_ssml.append('<break time="140ms"/>')
-    cuerpo = " ".join(partes_ssml)
-    ssml = f"<speak><prosody rate='{rate}' pitch='{pitch}'>{cuerpo}</prosody></speak>"
-    return ssml, tokens
-
 
 def _estimar_tiempos_palabras_en_tramo(
     texto_tramo: str,
@@ -315,73 +283,28 @@ def sintetizar_voz_con_tiempos(
         clasificar_palabras_clave(copia_palabras, es_noticia=es_noticia)
         return audio_c.copy(), copia_palabras
 
-    nombre_voz, rate, pitch = _mapa_perfil_voz(perfil)
-    ssml_marcas, tokens = _construir_ssml_con_marcas(texto_norm, rate, pitch)
-
-    if tts_beta is not None and tokens and _CONTADOR_LLAMADAS_TTS < MAX_LLAMADAS_TTS_SPOT:
-        try:
-            beta_client = client if isinstance(client, tts_beta.TextToSpeechClient) else tts_beta.TextToSpeechClient()
-            entrada = tts_beta.SynthesisInput(ssml=ssml_marcas)
-            voz = tts_beta.VoiceSelectionParams(language_code="es-US", name=nombre_voz)
-            cfg_beta = tts_beta.AudioConfig(audio_encoding=tts_beta.AudioEncoding.MP3)
-            req = tts_beta.SynthesizeSpeechRequest(
-                input=entrada,
-                voice=voz,
-                audio_config=cfg_beta,
-                enable_time_pointing=[
-                    tts_beta.SynthesizeSpeechRequest.TimepointType.SSML_MARK
-                ],
-            )
-            resp = beta_client.synthesize_speech(request=req)
-            _CONTADOR_LLAMADAS_TTS += 1
-
-            seg = AudioSegment.from_file(io.BytesIO(resp.audio_content), format="mp3")
-            audio_raw = core.seg_a_array(seg)
-
-            env = np.abs(audio_raw).max(axis=1)
-            activos = np.where(env > 0.015)[0]
-            offset_recorte_ms = 0.0
-            if len(activos) > 0:
-                ini_idx = max(0, activos[0] - int(core.SR * 0.025))
-                offset_recorte_ms = ini_idx * 1000.0 / core.SR
-
-            audio_proc = core.procesar_voz_broadcast_v13(core._recortar_silencio(audio_raw), perfil=perfil)
-            dur_total_ms = core._dur_ms(audio_proc)
-
-            mapa_marcas: dict[int, float] = {}
-            for tp in getattr(resp, "timepoints", []):
-                m = re.match(r"^w(\d+)$", getattr(tp, "mark_name", ""))
-                if m:
-                    idx_w = int(m.group(1))
-                    t_ms = max(0.0, float(tp.time_seconds) * 1000.0 - offset_recorte_ms)
-                    mapa_marcas[idx_w] = min(dur_total_ms, t_ms)
-
-            if len(mapa_marcas) >= max(1, len(tokens) // 2):
-                palabras_res: list[dict[str, Any]] = []
-                for idx, tok in enumerate(tokens):
-                    ini_ms = mapa_marcas.get(idx)
-                    if ini_ms is None:
-                        ini_ms = palabras_res[-1]["fin_ms"] if palabras_res else 0.0
-                    palabras_res.append({
-                        "texto": tok,
-                        "inicio_ms": round(ini_ms, 1),
-                        "fin_ms": round(ini_ms, 1),
-                        "es_clave": False,
-                        "categoria_clave": None,
-                    })
-
-                for i in range(len(palabras_res)):
-                    if i + 1 < len(palabras_res):
-                        fin_i = max(palabras_res[i]["inicio_ms"] + 40.0, palabras_res[i + 1]["inicio_ms"])
-                    else:
-                        fin_i = dur_total_ms
-                    palabras_res[i]["fin_ms"] = round(min(dur_total_ms, fin_i), 1)
-
-                clasificar_palabras_clave(palabras_res, es_noticia=es_noticia)
-                _CACHE_TTS_V14[clave_cache] = (audio_proc.copy(), [dict(p) for p in palabras_res])
-                return audio_proc, palabras_res
-        except Exception as e:
-            print(f"[Editor V14.1] Aviso timepoints v1beta1 no disponibles ({e}). Activando fallback por frases...", file=sys.stderr)
+    try:
+        audio_proc, marcas, offset = core.sintetizar_edge_con_tiempos(texto_norm, perfil)
+        _CONTADOR_LLAMADAS_TTS += 1
+        duracion = core._dur_ms(audio_proc)
+        palabras = []
+        # Conservar puntuación original cuando las fronteras corresponden a los tokens.
+        tokens = texto_norm.split()
+        for i, (palabra, inicio, dur) in enumerate(marcas):
+            if len(tokens) == len(marcas) and _limpiar_palabra_cmp(tokens[i]) == _limpiar_palabra_cmp(palabra):
+                palabra = tokens[i]
+            ini = max(0.0, min(duracion, inicio - offset))
+            fin = max(ini, min(duracion, inicio + dur - offset))
+            if fin > ini:
+                palabras.append({"texto": palabra, "inicio_ms": ini, "fin_ms": fin,
+                                 "es_clave": False, "categoria_clave": None})
+        if palabras:
+            clasificar_palabras_clave(palabras, es_noticia=es_noticia)
+            _CACHE_TTS_V14[clave_cache] = (audio_proc.copy(), [dict(p) for p in palabras])
+            return audio_proc, palabras
+        print("[Editor V14.1] Sin WordBoundary; fallback por frases.", file=sys.stderr)
+    except Exception as e:
+        print(f"[Editor V14.1] Edge TTS: {e}. Fallback por frases...", file=sys.stderr)
 
     try:
         frases = [f.strip() for f in re.split(r"(?<=[.,:;!?])\s+", texto_norm) if f.strip()]
