@@ -1,3 +1,4 @@
+
 name: Clima AzuraCast
 
 on:
@@ -5,8 +6,9 @@ on:
 
 jobs:
   actualizar-clima:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
     strategy:
       fail-fast: false
       matrix:
@@ -14,12 +16,17 @@ jobs:
           - id: NOGARADIO
             nombre: "Nogaradio"
             motor: "google"
+            velocidad: "+2%"
+            solo_clima: "0"
             script: "clima_azuracast.py"
+
           - id: REDIMIDOS
             nombre: "Radio Redimidos por Jesús"
             motor: "edge"
+            velocidad: ""
             solo_clima: "1"
             script: "run_emisora.py"
+
     steps:
       - name: Clonar repo
         uses: actions/checkout@v4
@@ -29,32 +36,69 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements.txt
 
-      - name: Instalar ffmpeg (con anti-cuelgues de red)
+      - name: Verificar e instalar FFmpeg
         run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout="15" update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout="15" install -y --no-install-recommends ffmpeg
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            echo "FFmpeg ya está instalado."
+          else
+            echo "Instalando FFmpeg..."
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout="15" update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout="15" install -y --no-install-recommends ffmpeg
+          fi
+
+          ffmpeg -version
+          ffprobe -version
 
       - name: Instalar dependencias
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --retries 3 --timeout 30 -r requirements.txt
 
       - name: Crear archivo de credenciales de Google
         if: matrix.motor == 'google'
         env:
           GCP_JSON: ${{ secrets.GCP_CREDENTIALS }}
-        run: echo "$GCP_JSON" > google_credentials.json
+        run: |
+          umask 077
+          printf '%s' "$GCP_JSON" > google_credentials.json
+
+      - name: Recuperar historial de Redimidos
+        if: matrix.id == 'REDIMIDOS'
+        uses: actions/cache/restore@v4
+        with:
+          path: .redimidos_history.json
+          key: redimidos-frases-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            redimidos-frases-v2-
 
       - name: Ejecutar script de clima (${{ matrix.nombre }})
         env:
           MOTOR_VOZ: ${{ matrix.motor }}
           GOOGLE_APPLICATION_CREDENTIALS: google_credentials.json
           NOMBRE_EMISORA: ${{ matrix.nombre }}
-          VELOCIDAD_VOZ: "+2%"
+          VELOCIDAD_VOZ: ${{ matrix.velocidad }}
           SOLO_CLIMA: ${{ matrix.solo_clima }}
           EDITOR_VOZ_V14: "1"
+
+          REDIMIDOS_HISTORIAL: ".redimidos_history.json"
+
           SFTP_HOST: ${{ secrets[format('SFTP_HOST_{0}', matrix.id)] || (matrix.id == 'NOGARADIO' && secrets.SFTP_HOST) || '' }}
           SFTP_PORT: ${{ secrets[format('SFTP_PORT_{0}', matrix.id)] || (matrix.id == 'NOGARADIO' && secrets.SFTP_PORT) || '' }}
           SFTP_USER: ${{ secrets[format('SFTP_USER_{0}', matrix.id)] || (matrix.id == 'NOGARADIO' && secrets.SFTP_USER) || '' }}
           SFTP_PASS: ${{ secrets[format('SFTP_PASS_{0}', matrix.id)] || (matrix.id == 'NOGARADIO' && secrets.SFTP_PASS) || '' }}
           SFTP_REMOTE_DIR: ${{ secrets[format('SFTP_REMOTE_DIR_{0}', matrix.id)] || (matrix.id == 'NOGARADIO' && secrets.SFTP_REMOTE_DIR) || '' }}
-        run: python ${{ matrix.script }}
+
+        run: python "${{ matrix.script }}"
+
+      - name: Guardar historial de Redimidos
+        if: success() && matrix.id == 'REDIMIDOS'
+        uses: actions/cache/save@v4
+        with:
+          path: .redimidos_history.json
+          key: redimidos-frases-v2-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Limpiar credenciales de Google
+        if: always() && matrix.motor == 'google'
+        run: rm -f google_credentials.json
